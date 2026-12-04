@@ -873,6 +873,68 @@ class MuseEngine:
         """显式释放当前线程所持有的页面和隔离上下文。"""
         self._close_page()
 
+    def video_context(self) -> dict:
+        """Read the upstream transcript position so another request can resume it."""
+        deadline = time.monotonic() + 30
+        while self._poll_chat()[2]:
+            if time.monotonic() >= deadline:
+                raise MuseGenerationError("视频已返回，但 Muse 对话仍在处理，暂时无法保存续写位置")
+            time.sleep(0.2)
+        snapshot = self.page.js(r"""(async () => {
+            const element = document.querySelector('textarea');
+            const key = Object.keys(element || {}).find(k => k.startsWith('__reactFiber$'));
+            let fiber = key && element[key];
+            let rpc = null;
+            while (fiber && !rpc) {
+                const value = fiber.memoizedProps && fiber.memoizedProps.value;
+                if (value && typeof value.sendRequest === 'function') rpc = value;
+                let dependency = fiber.dependencies && fiber.dependencies.firstContext;
+                while (dependency && !rpc) {
+                    const value = dependency.memoizedValue;
+                    if (value && typeof value.sendRequest === 'function') rpc = value;
+                    dependency = dependency.next;
+                }
+                fiber = fiber.return;
+            }
+            if (!rpc) return null;
+            const path = location.pathname;
+            const match = path.match(/^\/thread\/([^/]+)\/?$/);
+            if (!match || match[1] === 'new') return null;
+            const params = {limit: 1, session_id: match[1]};
+            const history = await rpc.sendRequest('chat.history', params);
+            const events = history && history.chat_events;
+            if (!Array.isArray(events) || !events.length) return null;
+            const latest = events.reduce((a, b) => a.seq > b.seq ? a : b);
+            return {path, revision: history.transcript_revision,
+                    head: {seq: latest.seq, message_id: latest.message_id}};
+        })()""", await_promise=True, timeout=40)
+        if not isinstance(snapshot, dict) or not snapshot.get("head"):
+            raise MuseGenerationError("未能读取 Muse 对话续写位置")
+        return snapshot
+
+    def resume_video_context(self, context: dict) -> bool:
+        """Restore a saved route and confirm it still ends at the selected version."""
+        path = context.get("path", "")
+        if not re.fullmatch(r"/thread/[A-Za-z0-9_-]+/?", path) or path.rstrip("/") == "/thread/new":
+            return False
+        try:
+            self.page.send("Page.navigate", {"url": "https://muse.ai" + path})
+            if not self._wait_ws_ready(self.page, timeout=self.cfg.login_wait):
+                return False
+            current = self.video_context()
+            if current != context:
+                return False
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                self._scroll_bottom()
+                if any(item.get("vSrc") or item.get("hasVideo") for item in self.attachments()):
+                    return True
+                time.sleep(0.2)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            log.info("Muse 续写位置已变化，使用选定版本素材恢复上下文 (%s)", type(exc).__name__)
+            return False
+
     def refresh(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         self._close_page()
         return self.ensure_page(cookies, expires, account_id=account_id)
@@ -2014,24 +2076,34 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None) -> dict:
+                 stop_event=None, reuse_thread: bool = False,
+                 capture_context: bool = False,
+                 excluded_media_hashes: set[str] | None = None) -> dict:
         deadline = time.monotonic() + timeout
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=False)
+        if not reuse_thread:
+            self.reset_thread(for_chat=False)
         self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
         upload = self._attach_images(refs) if refs else None
         if not refs:
             self._clear_attachments()
         try:
-            return self._generate_attached(prompt, expect, deadline, on_progress,
-                                           stop_event, (upload or {}).get("hashes") or set())
+            excluded_hashes = set(excluded_media_hashes or ()) | ((upload or {}).get("hashes") or set())
+            result = self._generate_attached(prompt, expect, deadline, on_progress,
+                                             stop_event, excluded_hashes)
+            if capture_context:
+                try:
+                    result["video_context"] = self.video_context()
+                except Exception as exc:  # noqa: BLE001
+                    result["context_error"] = str(exc)
+            return result
         finally:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
-                           on_progress, stop_event, upload_hashes: set) -> dict:
+                           on_progress, stop_event, excluded_hashes: set) -> dict:
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
@@ -2042,7 +2114,7 @@ class MuseEngine:
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
-        # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
+        # Restored history and reference previews can arrive after the baseline scan.
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("任务已取消")
@@ -2074,8 +2146,8 @@ class MuseEngine:
             except Exception:  # noqa: BLE001
                 self._debug_dump("extract-fail")
 
-            if data and hashlib.sha256(data).hexdigest() in upload_hashes:
-                log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
+            if data and hashlib.sha256(data).hexdigest() in excluded_hashes:
+                log.warning("命中的附件是参考素材或历史成片，忽略并继续等待")
                 baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
                 time.sleep(0.1)
                 continue
@@ -2099,9 +2171,9 @@ class MuseEngine:
                 raise MuseGenerationError("已生成但未能取回文件")
             with open(path, "rb") as f:
                 digest = hashlib.sha256(f.read()).hexdigest()
-            if digest in upload_hashes:
+            if digest in excluded_hashes:
                 os.remove(path)
-                log.warning("下载到的文件是本次上传的参考素材，忽略并继续等待")
+                log.warning("下载到的文件是参考素材或历史成片，忽略并继续等待")
                 baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
                 time.sleep(0.1)
                 continue
@@ -2116,7 +2188,7 @@ class MuseEngine:
                     "kind": kind,
                     "via": "download", "attachment": att.get("tid"),
                     "w": att.get("w"), "h": att.get("h")}
-        raise MuseGenerationError("页面只返回了本次上传的参考素材，未出现新的生成结果")
+        raise MuseGenerationError("页面只返回了参考素材或历史成片，未出现新的生成结果")
 
     @staticmethod
     def _pick_ext(mime: str, url: str, expect: str) -> str:

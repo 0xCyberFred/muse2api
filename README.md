@@ -338,7 +338,7 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
   ```
   返回任务 ID：`{"id": "task_xyz789", "status": "queued"}`
 
-  多图参考视频在同一个请求中使用有序的 `images` 数组；这里支持的是多张图片作为视频参考，不支持上传视频文件作为参考：
+  多图参考视频在同一个请求中使用有序的 `images` 数组。视频、音频等参考素材见后面的参考素材说明。
   ```bash
   curl -X POST "http://localhost:18610/v1/videos" \
     -H "Authorization: Bearer m2a_your_secret_key" \
@@ -363,13 +363,100 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
   ```json
   {
     "id": "task_xyz789",
-    "status": "succeeded",
+    "status": "completed",
     "progress": 100,
     "result": {
       "url": "http://localhost:18610/v1/media/vid_xyz789.mp4"
     }
   }
   ```
+
+#### 连续视频逐段预览与版本选择
+
+每次调用 `POST /v1/videos` 生成一段独立视频，通过 `GET /v1/videos/{task_id}` 等待 `status` 为 `completed`，使用 `result.url` 预览。后续请求将选定版本的任务 ID 填入 `parent_id`。调用方自行编写每段提示词，同一路径最多 6 段，每段 1 到 10 秒。
+
+第一段省略 `duration` 时沿用单段接口的 6 秒默认值，续写省略时默认 10 秒。以下示例均显式设置为 10 秒。
+
+```bash
+# 生成第一段，完成后记下返回的 id，以下以 FIRST_ID 表示
+curl -X POST "http://localhost:18610/v1/videos" \
+  -H "Authorization: Bearer <API_KEY>" \
+  -H "Idempotency-Key: first-v1" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "自定义第一段的角色、场景、动作和声音",
+    "duration": 10,
+    "size": "9:16",
+    "continuity": "conversation"
+  }'
+
+# 第一段预览满意后续写第二段，完成后记下 SECOND_A_ID
+curl -X POST "http://localhost:18610/v1/videos" \
+  -H "Authorization: Bearer <API_KEY>" \
+  -H "Idempotency-Key: second-v1" \
+  -H "Content-Type: application/json" \
+  -d '{"parent_id":"FIRST_ID","prompt":"自定义第二段内容","duration":10}'
+
+# 重做第二段时再次引用 FIRST_ID，完成后记下 SECOND_B_ID
+curl -X POST "http://localhost:18610/v1/videos" \
+  -H "Authorization: Bearer <API_KEY>" \
+  -H "Idempotency-Key: second-v2" \
+  -H "Content-Type: application/json" \
+  -d '{"parent_id":"FIRST_ID","prompt":"修改后的第二段内容","duration":10}'
+
+# 选中第二段 B 后，从 SECOND_B_ID 生成第三段，完成后记下 THIRD_ID
+curl -X POST "http://localhost:18610/v1/videos" \
+  -H "Authorization: Bearer <API_KEY>" \
+  -H "Idempotency-Key: third-v1" \
+  -H "Content-Type: application/json" \
+  -d '{"parent_id":"SECOND_B_ID","prompt":"自定义第三段内容","duration":10}'
+
+# 按选定路径合并为 30 秒视频，继续轮询返回的合并任务 id
+curl -X POST "http://localhost:18610/v1/videos/assemble" \
+  -H "Authorization: Bearer <API_KEY>" \
+  -H "Idempotency-Key: assembly-v1" \
+  -H "Content-Type: application/json" \
+  -d '{"segment_ids":["FIRST_ID","SECOND_B_ID","THIRD_ID"]}'
+```
+
+将示例中的 `FIRST_ID`、`SECOND_B_ID` 等占位符替换为实际返回的任务 ID。任务回执包含 `id`、`parent_id`、`root_id` 和 `segment_index`。查询父任务时，`children` 列出其直接候选版本及对应提示词、状态和视频 URL。
+
+- `parent_id` 指定本次选中的上一段。替换中间段后，后续段沿新版本重新生成，最后提交完整的新路径。
+- 顺序续写优先恢复同一账号的原 Muse 对话，并验证对话末尾仍对应选中的父段。重做分支或对话位置已变化时，服务使用选定路径的视频与提示词重建上下文。续写任务的 `context_source` 返回 `conversation` 或 `reference`，记录本次恢复方式。
+- `continuity` 默认 `last_frame`，会额外提取所选父段末帧作为起始帧参考。`conversation` 使用对话或选定路径视频恢复衔接。`reference_mode` 默认 `first_frame`，设为 `reference` 可将第一段上传的图片作为内容参考。
+- 续写继承父段的 `size`、`aspect_ratio`、`resolution`、`extra`、`continuity`、`reference_mode` 和原始参考素材，显式传入的字段覆盖对应设置。显式传入任意参考素材字段会替换本次继承的素材列表，`images: []` 清空后续上传的原始素材列表。恢复原对话时复用其中已有的原始素材，重建上下文时重新上传。新增衔接素材计入 Muse 每次最多 10 个附件的限制。
+- 同一账号的生成请求串行执行，每段结束后释放账号。父段需已成功完成且视频文件可用。失败任务保留父段和其他候选版本，可修改提示词后用新的幂等键重新提交。
+- `segment_ids` 按时间顺序包含从第一段开始的同一条完整路径，共 2 到 6 段。合并在本地使用 FFmpeg。Muse 返回累计视频时，服务提取新增尾段，最终合并使用这些独立片段。
+- 生成与合并均支持 `Idempotency-Key`，最长 256 个字符。相同键与相同请求返回同一任务，相同键用于不同请求返回 HTTP 409。每个新候选版本使用独立的键。
+- 重启后可从已完成任务继续。需要持久化整个 `data` 目录，其中 `tasks.json` 保存版本关系，`media` 保存视频，私有 `video-contexts` 保存对话位置、代理配置和参考素材。删除任务时清理其私有上下文。
+
+旧版单段任务有可用的视频和账号记录时，也可通过 `parent_id` 续写。缺少对话位置的旧任务使用选定路径的视频重建上下文。
+
+#### 一次提交全部自定义分段
+
+调用方可以通过 `segments` 提供自定义的 2 到 6 段内容。每段默认 10 秒，也可以给每一段同时填写 1 到 10 秒的 `duration`。`duration` 顶层字段填写时必须等于所有分段时长之和，服务不会替调用方编排固定的营销脚本。
+
+`continuity` 有两种衔接方式。`last_frame` 会提取上一段末帧作为下一段的第一个附件，`conversation` 会在同一账号、代理、浏览器上下文和 Muse 对话中继续生成。连续任务只租用一个账号，完成后再合并为一个 MP4。任务查询中的 `segments` 会保留每一段的状态和文件名。
+
+```bash
+curl -X POST "http://localhost:18610/v1/videos" \
+  -H "Authorization: Bearer m2a_your_secret_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "保持主体外观、场景和整体视觉风格一致",
+    "duration": 30,
+    "segments": [
+      {"prompt": "自定义第一段动作", "duration": 10},
+      {"prompt": "自定义第二段动作", "duration": 10},
+      {"prompt": "自定义第三段动作", "duration": 10}
+    ],
+    "continuity": "last_frame",
+    "reference_mode": "first_frame",
+    "size": "9:16"
+  }'
+```
+
+连续模式需要镜像中的 `ffmpeg` 和 `ffprobe`。每段仍由 Muse 分别生成，实际能否完成 6 段取决于账号和上游会话是否接受连续请求。
 
 ---
 

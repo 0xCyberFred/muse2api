@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -89,6 +90,11 @@ async def check(source, home):
     release = threading.Event()
     media = Path(module.CFG.media_dir) / "fixture.png"
     media.write_bytes(b"image fixture bytes")
+    video_media = Path(module.CFG.media_dir) / "fixture.mp4"
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "color=red:s=160x120:d=6", "-c:v", "libx264", "-threads", "1", "-y", str(video_media),
+    ], check=True, capture_output=True)
 
     def generation(prompt, kind, timeout, **kwargs):
         references = kwargs.get("reference_images")
@@ -98,8 +104,9 @@ async def check(source, home):
         assert release.wait(2), "test worker not released"
         if "FAIL_FIXTURE" in prompt:
             raise module.MuseGenerationError("fixture generation failed")
-        return {"filename": media.name, "size": media.stat().st_size,
-                "kind": "image", "path": str(media)}, "fixture-account"
+        output = video_media if kind == "video" else media
+        return {"filename": output.name, "size": output.stat().st_size,
+                "kind": kind, "path": str(output)}, "fixture-account"
 
     locked_impl = module._run_generation_locked if hasattr(module, "_run_generation_locked") else None
     if locked_impl:

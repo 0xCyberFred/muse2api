@@ -38,7 +38,9 @@ import logging
 import os
 import re
 import queue
+from pathlib import Path
 import threading
+import tempfile
 import time
 import uuid
 import zipfile
@@ -60,6 +62,10 @@ from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
+from continuous_video import (ContinuousVideoError, VideoSegment, assemble_video,
+                              history_reference, last_frame, make_storyboard,
+                              media_path, normalize_segment, probe_video,
+                              require_media_tools, segment_prompt)
 
 import sys
 log = logging.getLogger("muse2api")
@@ -237,6 +243,7 @@ class AccountPoolManager:
 GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
 IMAGE_TASK_LOCK = threading.Lock()
+VIDEO_TASK_LOCK = threading.Lock()
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -577,9 +584,9 @@ class ImageRequest(BaseModel):
 
 
 class VideoRequest(BaseModel):
-    prompt: str
+    prompt: str = ""
     model: str = "muse-video"
-    duration: int | None = None
+    duration: int | None = Field(default=None, ge=1)
     size: str | None = None
     aspect_ratio: str | None = None
     resolution: str | None = None
@@ -592,6 +599,17 @@ class VideoRequest(BaseModel):
     files: list | None = None
     image_url: Any = None
     reference_image: str | None = None
+    parent_id: str | None = Field(default=None, min_length=1, max_length=100)
+    # Optional caller-defined continuous plan.  A missing plan keeps the
+    # existing one-turn video behavior.
+    segments: list[VideoSegment] | None = None
+    segment_duration: int = Field(default=10, ge=1, le=10)
+    continuity: str = "last_frame"       # last_frame | conversation
+    reference_mode: str = "first_frame"  # first_frame | reference
+
+
+class VideoAssemblyRequest(BaseModel):
+    segment_ids: list[str] = Field(min_length=2, max_length=6)
 
 
 class ChatMessage(BaseModel):
@@ -1035,7 +1053,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     refs = _video_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
-    if any(k != "image" for k in kinds):
+    if any(k != "image" for k in kinds) or r.reference_mode == "reference":
         # 不再默认「第一张图作起始画面」：实测会把模型拉回图片场景、忽略参考视频
         reference_instruction = (
             f"基于我本次上传的参考素材（{_describe_kinds(kinds)}）生成视频"
@@ -1388,6 +1406,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     engine_kwargs["reference_images"] = refs
                 if stop_event is not None:
                     engine_kwargs["stop_event"] = stop_event
+                if kind == "video":
+                    engine_kwargs["capture_context"] = True
                 res = engine.generate(cur_acc["cookies"], prompt, expect=kind,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
@@ -1435,6 +1455,416 @@ def _record_generation_failure(cur_acc: dict, exc: Exception) -> Exception:
         return exc
     engine.close_current_page()
     return MuseGenerationError(f"生成失败: {exc}")
+
+
+def _continuous_plan(req: VideoRequest) -> tuple[list[dict], dict] | None:
+    """Validate a caller-defined multi-turn video plan before queuing it."""
+    if req.segments is None:
+        return None
+    if req.continuity not in ("last_frame", "conversation"):
+        raise HTTPException(400, "continuity 只能是 last_frame 或 conversation")
+    if req.reference_mode not in ("first_frame", "reference"):
+        raise HTTPException(400, "reference_mode 只能是 first_frame 或 reference")
+    try:
+        storyboard = make_storyboard(req.segments, req.segment_duration, req.duration)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    context = {
+        "prompt": req.prompt.strip(),
+        "duration": sum(segment["duration"] for segment in storyboard),
+        "size": req.size,
+        "aspect_ratio": req.aspect_ratio,
+        "resolution": req.resolution,
+        "extra": req.extra,
+        "continuity": req.continuity,
+        "reference_mode": req.reference_mode,
+    }
+    return storyboard, context
+
+
+def _video_state_path(task_id: str) -> Path:
+    if not re.fullmatch(r"task_[a-f0-9]{20}", task_id):
+        raise MuseGenerationError("视频任务 ID 无效")
+    return Path(CFG.data_dir) / "video-contexts" / (task_id + ".json")
+
+
+def _save_video_state(task_id: str, value: dict):
+    with VIDEO_TASK_LOCK:
+        if not store.get_task(task_id):
+            return
+        path = _video_state_path(task_id)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".context-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w") as output:
+                json.dump(value, output, ensure_ascii=False)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+
+def _load_video_state(task_id: str) -> dict:
+    path = _video_state_path(task_id)
+    if not path.exists():
+        return {}
+    try:
+        value = json.loads(path.read_text())
+        if not isinstance(value, dict):
+            raise ValueError("invalid video context")
+        return value
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, "视频续写上下文读取失败，请检查持久化数据") from exc
+
+
+def _video_chain(task_id: str) -> list[dict]:
+    """Resolve the exact selected versions, including tasks from earlier releases."""
+    chain = []
+    seen = set()
+    while task_id:
+        if task_id in seen or len(chain) >= 6:
+            raise HTTPException(400, "视频版本链无效，最多支持 6 段")
+        seen.add(task_id)
+        task = store.get_task(task_id)
+        if not task or task.get("kind") != "video":
+            raise HTTPException(404, f"视频任务 {task_id} 不存在")
+        if task.get("status") not in ("completed", "succeeded", "success", "done"):
+            raise HTTPException(409, f"视频任务 {task_id} 尚未成功完成")
+        if task.get("continuous") or task.get("operation") == "assemble":
+            raise HTTPException(400, "parent_id 和 segment_ids 需要引用独立分段任务")
+        result = task.get("result") or {}
+        filename = result.get("filename")
+        if not filename:
+            raise HTTPException(409, f"视频任务 {task_id} 缺少成片文件")
+        try:
+            path = media_path(CFG.media_dir, filename)
+            info = probe_video(path)
+        except MuseGenerationError as exc:
+            raise HTTPException(409, f"视频任务 {task_id} 的文件不可用：{exc}") from exc
+        duration = task.get("duration") or result.get("duration") or round(info["duration"])
+        if not isinstance(duration, int) or not 1 <= duration <= 10 \
+                or abs(info["duration"] - duration) > 0.5:
+            raise HTTPException(400, f"视频任务 {task_id} 需要是 1 到 10 秒的独立分段")
+        chain.append({"id": task_id, "parent_id": task.get("parent_id"),
+                      "prompt": task["prompt"], "duration": duration,
+                      "filename": filename, "source_filename": result.get("source_filename"),
+                      "account": task.get("account")})
+        task_id = task.get("parent_id")
+    return list(reversed(chain))
+
+
+def _video_receipt(task: dict) -> dict:
+    return {"id": task["id"], "task_id": task["id"], "object": "video.task",
+            "status": task["status"], "progress": task.get("progress", 10),
+            "created_at": task["created_at"],
+            **{key: task[key] for key in ("parent_id", "root_id", "segment_index") if key in task}}
+
+
+def _create_video_task(prompt: str, request: dict, metadata: dict,
+                       idempotency_key: str | None) -> tuple[dict, bool]:
+    if idempotency_key and len(idempotency_key) > 256:
+        raise HTTPException(400, "Idempotency-Key 最长 256 个字符")
+    key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
+    request_hash = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+    with VIDEO_TASK_LOCK:
+        if key_hash:
+            for existing in list(store.tasks.values()):
+                if existing.get("video_request_key") == key_hash:
+                    if existing.get("video_request_hash") != request_hash:
+                        raise HTTPException(409, "Idempotency-Key 已用于不同的视频请求")
+                    return dict(existing), False
+        task = store.create_task("video", prompt)
+        if "segment_index" in metadata and not metadata.get("root_id"):
+            metadata["root_id"] = task["id"]
+        store.update_task(task["id"], **{**metadata, "progress": 10, "queue_elapsed": 0.0,
+                                        "video_request_key": key_hash, "video_request_hash": request_hash})
+        return dict(task), True
+
+
+def _run_video_continuation(task_id: str, request: dict, chain: list[dict],
+                            references: list[str], parent_state: dict, timeout: int,
+                            timing: TaskTiming) -> dict:
+    """Lease the parent account only for this turn and restore the selected branch."""
+    queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
+    started = time.monotonic()
+    acquired = GEN_LOCK.acquire(timeout=queue_timeout or None)
+    queued = time.monotonic() - started
+    timing.queued(queued)
+    if not acquired:
+        raise MuseGenerationError("排队时限已到，尚未开始视频续写")
+    account = None
+    try:
+        wait_started = time.monotonic()
+        account = ACCOUNT_POOL.acquire(account_id=chain[-1]["account"],
+                                       timeout=max(0.001, queue_timeout - queued) if queue_timeout else None)
+        timing.queued(queued + time.monotonic() - wait_started)
+        timing.acquired()
+        timing.account(account["id"], 1)
+        deadline = time.monotonic() + timeout
+        proxy = parent_state.get("proxy", account.get("proxy"))
+        _bind_account_proxy({**account, "proxy": proxy})
+        refreshed = _renew_and_persist(account["id"], wake_vm=True)
+        if refreshed:
+            account = refreshed
+        engine.start()
+        engine.ensure_page(account["cookies"], account.get("cookies_exp"), account_id=account["id"])
+        context = parent_state.get("video_context")
+        restored = bool(context and engine.resume_video_context(context))
+        refs = list(references)
+        if restored and references == parent_state.get("references", []):
+            refs = []
+        prompt = segment_prompt({**request, "prompt": ""},
+                                {"index": len(chain) + 1, "duration": request["duration"],
+                                 "prompt": request["prompt"]}, None, bool(references))
+        if not restored:
+            refs = [history_reference(CFG.media_dir, chain)] + refs
+            history = "\n".join(f"第 {index} 段（{item['duration']} 秒）：{item['prompt']}"
+                                for index, item in enumerate(chain, 1))
+            prompt = ("本次上传的视频按时间顺序包含全部已选定分段，以该视频结尾作为续写位置。\n"
+                      + history + "\n" + prompt)
+        if request["continuity"] == "last_frame":
+            frame = last_frame(media_path(CFG.media_dir, chain[-1]["filename"]))
+            refs.insert(0, frame)
+        if len(refs) > MAX_REFERENCE_IMAGES:
+            raise MuseGenerationError(f"续写所需素材超过 {MAX_REFERENCE_IMAGES} 个附件限制")
+        prepared = _prepare_reference_images(refs)
+        excluded_hashes = set()
+        for item in chain:
+            filenames = {item["filename"]}
+            if item.get("source_filename") and (Path(CFG.media_dir) / item["source_filename"]).is_file():
+                filenames.add(item["source_filename"])
+            for filename in filenames:
+                with media_path(CFG.media_dir, filename).open("rb") as video:
+                    excluded_hashes.add(hashlib.file_digest(video, "sha256").hexdigest())
+        mode = "conversation" if restored else "reference"
+        store.update_task(task_id, api_prompt=prompt, context_source=mode)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise MuseGenerationError("视频续写准备超时，尚未发送提示词")
+        result = engine.generate(
+            account["cookies"], prompt, expect="video", timeout=remaining,
+            expires=account.get("cookies_exp"), account_id=account["id"],
+            on_progress=lambda value: store.update_task(task_id, progress=value),
+            reference_images=prepared or None, reuse_thread=restored, capture_context=True,
+            excluded_media_hashes=excluded_hashes)
+        result = normalize_segment(CFG.media_dir, result, request["duration"],
+                                   previous_duration=sum(item["duration"] for item in chain))
+        _save_video_state(task_id, {"settings": request, "references": references,
+                                    "proxy": proxy, "video_context": result.get("video_context")})
+        store.mark(account["id"], True, "")
+        _sync_cookies(account["id"])
+        return result
+    except Exception as exc:  # noqa: BLE001
+        if account:
+            if isinstance(exc, MuseServiceBusyError):
+                _note_overload()
+            _record_generation_failure(account, exc)
+        raise
+    finally:
+        try:
+            engine.close_current_page()
+        finally:
+            _clear_account_proxy()
+            if account:
+                ACCOUNT_POOL.release(account["id"])
+            GEN_LOCK.release()
+
+
+def _continuous_progress(index: int, count: int, value: float) -> int:
+    """Map one Muse turn's observed progress into whole-task progress."""
+    try:
+        local = min(100.0, max(0.0, float(value)))
+    except (TypeError, ValueError):
+        local = 0.0
+    return int(round(15 + ((index + local / 100.0) / count) * 80))
+
+
+def _run_continuous_generation(request_context: dict, storyboard: list[dict],
+                               reference_images: list[str], timeout: int,
+                               on_progress=None, on_acquired=None, on_account=None,
+                               on_queue=None, on_error=None, on_segment=None
+                               ) -> tuple[dict, str, list[dict]]:
+    """Generate all segments on one account, proxy, page and Muse thread."""
+    if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
+        raise MuseGenerationError("没有可用的生成账号，请检查账号池")
+    if request_context.get("continuity") == "last_frame" \
+            and len(reference_images) >= MAX_REFERENCE_IMAGES:
+        raise MuseGenerationError(
+            f"末帧衔接会额外占用 1 个附件，原始参考素材最多 {MAX_REFERENCE_IMAGES - 1} 个")
+
+    queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
+    queued = 0.0
+    t0 = time.monotonic()
+    acquired_slot = GEN_LOCK.acquire(timeout=queue_timeout or None)
+    queued += time.monotonic() - t0
+    _generation_callback(on_queue, queued)
+    if not acquired_slot:
+        raise MuseGenerationError("排队时限已到，尚未开始连续视频生成")
+
+    current_account = None
+    completed: list[dict] = []
+    frame = None
+
+    def update_segment(index: int, **values):
+        state = storyboard[index]
+        state.update(values)
+        _generation_callback(on_segment, [dict(item) for item in storyboard])
+
+    def fail(message: str, exc: BaseException | None = None):
+        # Keep every requested segment in the task record.  Completed media
+        # remains completed when a later local step, such as frame extraction
+        # or final assembly, fails.
+        changed = False
+        for item in storyboard:
+            if item.get("status") == "processing":
+                item["status"] = "failed"
+                item["error"] = message
+                changed = True
+        if changed:
+            _generation_callback(on_segment, [dict(item) for item in storyboard])
+        partial = [dict(item) for item in storyboard]
+        error = ContinuousVideoError(message, partial,
+                                     current_account.get("id") if current_account else None)
+        if exc is not None:
+            raise error from exc
+        raise error
+
+    try:
+        remaining_queue = max(0.001, queue_timeout - queued) if queue_timeout else None
+        account_wait_started = time.monotonic()
+        current_account = ACCOUNT_POOL.acquire(timeout=remaining_queue)
+        queued += time.monotonic() - account_wait_started
+        _generation_callback(on_queue, queued)
+        deadline = time.monotonic() + max(1, timeout)
+        _generation_callback(on_acquired)
+        _generation_callback(on_account, current_account["id"], 1)
+        _bind_account_proxy(current_account)
+        refreshed = _renew_and_persist(current_account["id"], wake_vm=True)
+        if refreshed:
+            current_account = refreshed
+        engine.start()
+
+        for index, segment in enumerate(storyboard):
+            if time.monotonic() >= deadline:
+                update_segment(index, status="failed", error="连续视频生成时限已到")
+                fail("连续视频生成时限已到")
+            update_segment(index, status="processing", started_at=int(time.time()))
+            prompt = segment_prompt(request_context, segment, len(storyboard),
+                                    bool(reference_images))
+            refs = list(reference_images)
+            if index > 0:
+                if request_context["continuity"] == "last_frame":
+                    if not frame:
+                        fail("上一段没有可用的末帧，无法继续生成")
+                    refs = [frame] + refs
+                else:
+                    # The first turn already uploaded the caller's references.
+                    # Conversation mode relies on that same Muse thread.
+                    refs = []
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                update_segment(index, status="failed", error="连续视频生成时限已到")
+                fail("连续视频生成时限已到")
+
+            def segment_progress(value, segment_index=index):
+                _generation_callback(on_progress,
+                                     _continuous_progress(segment_index, len(storyboard), value))
+
+            try:
+                result = engine.generate(
+                    current_account["cookies"], prompt, expect="video", timeout=remaining,
+                    expires=current_account.get("cookies_exp"),
+                    account_id=current_account["id"], on_progress=segment_progress,
+                    reference_images=refs or None, reuse_thread=index > 0)
+                metadata = probe_video(
+                    result.get("path") or os.path.join(CFG.media_dir, result["filename"]))
+                if abs(metadata["duration"] - segment["duration"]) > 0.5:
+                    result = normalize_segment(
+                        CFG.media_dir, result, segment["duration"],
+                        previous_duration=sum(item["duration"] for item in completed))
+                    metadata = probe_video(result["path"])
+            except Exception as exc:  # noqa: BLE001 - preserve completed segments
+                message = f"第 {index + 1} 段生成失败：{exc}"
+                if isinstance(exc, MuseServiceBusyError):
+                    _note_overload()
+                exc = _record_generation_failure(current_account, exc)
+                update_segment(index, status="failed", error=message)
+                if on_error:
+                    on_error(message)
+                fail(message, exc)
+
+            state = {
+                "index": segment["index"],
+                "duration": segment["duration"],
+                "prompt": segment["prompt"],
+                "status": "completed",
+                "filename": result["filename"],
+                "bytes": result["size"],
+                "kind": result.get("kind", "video"),
+                "actual_duration": metadata["duration"],
+            }
+            completed.append(state)
+            storyboard[index].update(state)
+            _generation_callback(on_segment, [dict(item) for item in storyboard])
+            _generation_callback(on_progress, _continuous_progress(index, len(storyboard), 100))
+
+            if index < len(storyboard) - 1 \
+                    and request_context["continuity"] == "last_frame":
+                try:
+                    frame = last_frame(
+                        result.get("path") or os.path.join(CFG.media_dir, result["filename"]),
+                        duration=segment["duration"])
+                except Exception as exc:  # noqa: BLE001
+                    message = f"第 {index + 1} 段末帧提取失败：{exc}"
+                    completed[-1]["continuity_error"] = message
+                    update_segment(index, continuity_error=message)
+                    update_segment(index + 1, status="failed", error=message)
+                    if on_error:
+                        on_error(message)
+                    fail(message, exc)
+
+        try:
+            final = assemble_video(CFG.media_dir, completed, request_context["duration"])
+        except Exception as exc:  # noqa: BLE001
+            message = f"连续视频合成失败：{exc}"
+            if on_error:
+                on_error(message)
+            fail(message, exc)
+        store.mark(current_account["id"], True, "")
+        _sync_cookies(current_account["id"])
+        return final, current_account["id"], completed
+    except ContinuousVideoError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if current_account:
+            if isinstance(exc, MuseAuthError):
+                store.mark(current_account["id"], False, str(exc))
+            elif isinstance(exc, MuseProxyError):
+                store.touch_keepalive(current_account["id"], None, f"代理异常: {str(exc)[:160]}")
+            else:
+                store.mark(current_account["id"], True, f"任务异常: {str(exc)[:200]}")
+        message = str(exc)
+        pending = next((item for item in storyboard
+                        if item.get("status") == "pending"), None)
+        if pending:
+            pending.update(status="failed", error=message)
+            _generation_callback(on_segment, [dict(item) for item in storyboard])
+        raise ContinuousVideoError(message, [dict(item) for item in storyboard],
+                                   current_account.get("id") if current_account else None) from exc
+    finally:
+        try:
+            if current_account:
+                ACCOUNT_POOL.release(current_account.get("id"))
+        finally:
+            try:
+                engine.close_current_page()
+            finally:
+                try:
+                    _clear_account_proxy()
+                finally:
+                    GEN_LOCK.release()
 
 
 # ------------------------- 基础接口 -------------------------
@@ -1694,16 +2124,89 @@ async def images_edits(request: Request, _=Depends(auth)):
 # ------------------------- 生视频（异步任务） -------------------------
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
-async def create_video(req: VideoRequest, _=Depends(auth)):
+async def create_video(req: VideoRequest, _=Depends(auth),
+                       idempotency_key: str | None = Header(default=None)):
+    idempotency_key = idempotency_key if isinstance(idempotency_key, str) else None
+    if req.parent_id and req.segments is not None:
+        raise HTTPException(400, "parent_id 续写需要每次提交一段内容")
+    plan = _continuous_plan(req)
+    if plan is None and not req.prompt.strip():
+        raise HTTPException(400, "prompt 不能为空")
+    if plan is None:
+        try:
+            require_media_tools()
+        except MuseGenerationError as exc:
+            raise HTTPException(503, str(exc)) from exc
+    chain = await asyncio.to_thread(_video_chain, req.parent_id) if req.parent_id else []
+    parent_state = _load_video_state(req.parent_id) if req.parent_id else {}
+    settings = dict(parent_state.get("settings") or {})
+    for key in ("size", "aspect_ratio", "resolution", "extra", "continuity", "reference_mode"):
+        if key in req.model_fields_set or key not in settings:
+            settings[key] = getattr(req, key)
+    settings.update(prompt=req.prompt.strip(),
+                    duration=req.duration if req.duration is not None else (10 if chain else 6))
+    if settings["continuity"] not in ("last_frame", "conversation"):
+        raise HTTPException(400, "continuity 只能是 last_frame 或 conversation")
+    if chain:
+        if len(chain) >= 6:
+            raise HTTPException(400, "连续视频最多支持 6 段")
+        if not 1 <= settings["duration"] <= 10:
+            raise HTTPException(400, "续写分段 duration 必须在 1 到 10 秒之间")
+        if not chain[-1].get("account"):
+            raise HTTPException(409, "上一段缺少生成账号记录，无法恢复续写")
+    if settings["reference_mode"] not in ("first_frame", "reference"):
+        raise HTTPException(400, "reference_mode 只能是 first_frame 或 reference")
+    reference_fields = {"images", "videos", "audios", "files", "image", "image_url",
+                        "reference_image"}
+    raw_references = _video_references(req)
+    if chain and not reference_fields.intersection(req.model_fields_set):
+        raw_references = parent_state.get("references") or []
     ref_images = await asyncio.to_thread(
-        _prepare_reference_images, _video_references(req))
+        _prepare_reference_images, raw_references)
+    if plan is not None:
+        storyboard, request_context = plan
+        if req.continuity == "last_frame" and len(ref_images) >= MAX_REFERENCE_IMAGES:
+            raise HTTPException(
+                400, f"末帧衔接会额外占用 1 个附件，原始参考素材最多 {MAX_REFERENCE_IMAGES - 1} 个")
+        try:
+            require_media_tools()
+        except MuseGenerationError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        # A continuous task performs several sequential Muse turns.  The
+        # default budget therefore scales with the number of requested turns.
+        timeout = req.timeout or CFG.video_timeout * len(storyboard)
+        prompt = "\n\n".join(
+            segment_prompt(request_context, item, len(storyboard), bool(ref_images))
+            for item in storyboard)
+    else:
+        storyboard = None
+        request_context = None
+        prompt = req.prompt if chain else build_video_prompt(req, _reference_kinds(ref_images))
+        timeout = req.timeout or CFG.video_timeout
 
-    prompt = build_video_prompt(req, _reference_kinds(ref_images))
-    timeout = req.timeout or CFG.video_timeout
-    task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
-
-    store.update_task(task["id"], progress=10)
+    task_metadata = {"api_prompt": prompt, "queue_elapsed": 0.0}
+    if storyboard is not None:
+        task_metadata.update({
+            "continuous": True,
+            "continuity": req.continuity,
+            "reference_mode": req.reference_mode,
+            "total_duration": request_context["duration"],
+            "segments": storyboard,
+        })
+    else:
+        task_metadata.update({"parent_id": req.parent_id,
+                              "root_id": chain[0]["id"] if chain else None,
+                              "segment_index": len(chain) + 1,
+                              "duration": settings["duration"],
+                              "total_duration": sum(item["duration"] for item in chain) + settings["duration"],
+                              "continuity": settings["continuity"],
+                              "operation": "continue" if chain else "generate"})
+    task, created = _create_video_task(
+        req.prompt, {"operation": "generate", "request": req.model_dump(),
+                     "fields": sorted(req.model_fields_set), "settings": settings,
+                     "references": ref_images}, task_metadata, idempotency_key)
+    if not created:
+        return _video_receipt(task)
 
     def worker():
         timing = TaskTiming(store, task["id"])
@@ -1713,24 +2216,108 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         try:
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
-            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
-                                          reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+            if chain:
+                res = _run_video_continuation(task["id"], settings, chain, ref_images,
+                                               parent_state, timeout, timing)
+                acc_id = chain[-1]["account"]
+            elif storyboard is not None:
+                def segment_cb(states):
+                    store.update_task(task["id"], segments=states)
+
+                res, acc_id, segment_results = _run_continuous_generation(
+                    request_context, storyboard, ref_images, timeout,
+                    on_progress=prog_cb, on_acquired=_on_acquired,
+                    on_account=timing.account, on_queue=timing.queued,
+                    on_error=timing.error, on_segment=segment_cb)
+            else:
+                res, acc_id = _run_generation(
+                    prompt, "video", timeout, on_progress=prog_cb,
+                    reference_images=ref_images, on_acquired=_on_acquired,
+                    on_account=timing.account, on_queue=timing.queued,
+                    on_error=timing.error)
+                if 1 <= settings["duration"] <= 10:
+                    res = normalize_segment(CFG.media_dir, res, settings["duration"])
+                _save_video_state(task["id"], {"settings": settings, "references": ref_images,
+                                                "proxy": (store.get_account(acc_id) or {}).get("proxy"),
+                                                "video_context": res.get("video_context")})
             vurl = media_url(res["filename"])
+            result = {"url": vurl, "filename": res["filename"],
+                      "bytes": res["size"], "kind": res["kind"]}
+            if storyboard is not None:
+                result.update({"duration": request_context["duration"],
+                               "segments": segment_results,
+                               "continuity": req.continuity,
+                               "reference_mode": req.reference_mode})
+            else:
+                result.update({"duration": settings["duration"],
+                               "parent_id": req.parent_id,
+                               "root_id": task["root_id"],
+                               "segment_index": task["segment_index"],
+                               "context_available": bool(res.get("video_context"))})
+                if res.get("source_filename"):
+                    result["source_filename"] = res["source_filename"]
+                    result["source_start"] = res["source_start"]
+                if res.get("context_error"):
+                    result["context_error"] = res["context_error"]
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
-                              **timing.finish(),
-                              url=vurl,
-                              video={"url": vurl},
-                              result={"url": vurl,
-                                      "filename": res["filename"],
-                                      "bytes": res["size"], "kind": res["kind"]})
+                              **timing.finish(), url=vurl, video={"url": vurl}, result=result)
+        except ContinuousVideoError as exc:
+            store.update_task(task["id"], status="failed", account=exc.account_id,
+                              segments=exc.segments, **timing.finish(), error=str(exc))
         except Exception as exc:  # noqa: BLE001
             store.update_task(task["id"], status="failed",
                               **timing.finish(), error=str(exc))
 
     threading.Thread(target=worker, daemon=True).start()
-    return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
-            "progress": 10, "created_at": task["created_at"]}
+    return _video_receipt(task)
+
+
+@app.post("/v1/videos/assemble")
+async def assemble_videos(req: VideoAssemblyRequest, _=Depends(auth),
+                          idempotency_key: str | None = Header(default=None)):
+    try:
+        require_media_tools()
+    except MuseGenerationError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    chain = await asyncio.to_thread(_video_chain, req.segment_ids[-1])
+    if [item["id"] for item in chain] != req.segment_ids:
+        raise HTTPException(400, "segment_ids 需按顺序包含同一路径从第一段开始的已选版本")
+    duration = sum(item["duration"] for item in chain)
+    idempotency_key = idempotency_key if isinstance(idempotency_key, str) else None
+    task, created = _create_video_task(
+        "\n".join(item["prompt"] for item in chain),
+        {"operation": "assemble", "segment_ids": req.segment_ids},
+        {"operation": "assemble", "segment_ids": req.segment_ids,
+         "root_id": chain[0]["id"], "duration": duration}, idempotency_key)
+    if not created:
+        return _video_receipt(task)
+
+    def worker():
+        timing = TaskTiming(store, task["id"])
+        acquired = False
+        try:
+            queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
+            started = time.monotonic()
+            acquired = GEN_LOCK.acquire(timeout=queue_timeout or None)
+            timing.queued(time.monotonic() - started)
+            if not acquired:
+                raise MuseGenerationError("排队时限已到，尚未开始视频合并")
+            timing.acquired()
+            res = assemble_video(CFG.media_dir, chain, duration)
+            url = media_url(res["filename"])
+            store.update_task(task["id"], status="completed", progress=100,
+                              url=url, video={"url": url}, **timing.finish(),
+                              result={"filename": res["filename"], "url": url,
+                                      "bytes": res["size"], "kind": "video",
+                                      "duration": duration, "segment_ids": req.segment_ids})
+        except Exception as exc:  # noqa: BLE001
+            store.update_task(task["id"], status="failed", error=str(exc), **timing.finish())
+        finally:
+            if acquired:
+                GEN_LOCK.release()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return _video_receipt(task)
 
 
 @app.get("/v1/videos/{task_id}")
@@ -1755,6 +2342,11 @@ def get_video(task_id: str, _=Depends(auth)):
         out["url"] = vurl
         if "video" not in out:
             out["video"] = {"url": vurl}
+    out["children"] = [
+        {"id": item["id"], "prompt": item["prompt"], "status": item["status"],
+         "created_at": item["created_at"], "url": item.get("url")}
+        for item in list(store.tasks.values()) if item.get("parent_id") == task_id
+    ]
     return out
 
 
@@ -2516,14 +3108,21 @@ def admin_tasks(limit: int = 50, _=Depends(auth)):
 
 @app.delete("/admin/tasks/{tid}")
 def del_task(tid: str, _=Depends(auth)):
-    if not store.delete_task(tid):
-        raise HTTPException(404, "任务不存在")
+    with VIDEO_TASK_LOCK:
+        if not store.delete_task(tid):
+            raise HTTPException(404, "任务不存在")
+        _video_state_path(tid).unlink(missing_ok=True)
     return {"deleted": True}
 
 
 @app.post("/admin/tasks/clear")
 def clear_tasks(payload: dict = Body(default={}), _=Depends(auth)):
-    return {"removed": store.clear_tasks(int(payload.get("keep") or 0))}
+    with VIDEO_TASK_LOCK:
+        previous_ids = set(store.tasks)
+        removed = store.clear_tasks(int(payload.get("keep") or 0))
+        for tid in previous_ids - set(store.tasks):
+            _video_state_path(tid).unlink(missing_ok=True)
+    return {"removed": removed}
 
 
 @app.get("/admin/media")
@@ -2807,7 +3406,7 @@ REPO_URL = f"https://github.com/{REPO_SLUG}"
 MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
     "app.py", "engine.py", "store.py", "cdp.py", "config.py", "proxy.py",
-    "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
+    "continuous_video.py", "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
     "Dockerfile", "docker-compose.yml", ".env.example", ".gitignore",
     "LICENSE", "extension", "deploy", "tools",
