@@ -285,3 +285,97 @@ def test_restored_conversation_reuses_its_ten_original_references(video_api):
     assert second["status"] == "completed", second
     assert second["context_source"] == "conversation"
     assert calls[-1]["reference_images"] is None
+
+
+@pytest.mark.parametrize("reference_field", ["images", "image", "image_url", "reference_image"])
+@pytest.mark.parametrize("continuity", ["conversation", "last_frame"])
+def test_explicit_reference_is_reattached_in_restored_conversation(
+        video_api, reference_field, continuity):
+    _, create, _, calls, _ = video_api
+    reference = "data:image/png;base64,Zml4dHVyZQ=="
+    first = create(continuity=continuity, images=[reference])
+    explicit_reference = [reference] if reference_field == "images" else reference
+
+    second = create("Keep the subject shown in the reference", first["id"],
+                    **{reference_field: explicit_reference})
+
+    assert second["status"] == "completed", second
+    assert second["context_source"] == "conversation"
+    assert calls[-1]["reuse_thread"] is True
+    uploaded = calls[-1]["reference_images"]
+    assert uploaded[-1] == reference
+    assert len(uploaded) == (2 if continuity == "last_frame" else 1)
+    if continuity == "last_frame":
+        assert uploaded[0].startswith("data:image/png;")
+        assert uploaded[0] != reference
+    assert app._load_video_state(second["id"])["references"] == [reference]
+
+
+def test_explicit_reference_override_is_inherited_by_the_next_segment(video_api):
+    _, create, _, calls, _ = video_api
+    original = "data:image/png;base64,b3JpZ2luYWw="
+    replacement = "data:image/png;base64,cmVwbGFjZW1lbnQ="
+    first = create(continuity="conversation", images=[original])
+    second = create("Use the updated reference", first["id"], images=[replacement])
+
+    assert second["status"] == "completed", second
+    assert calls[-1]["reference_images"] == [replacement]
+    third = create("Continue", second["id"])
+    assert third["status"] == "completed", third
+    assert calls[-1]["reference_images"] is None
+    assert app._load_video_state(third["id"])["references"] == [replacement]
+
+
+def test_explicit_empty_references_clear_inherited_uploads(video_api):
+    _, create, _, calls, _ = video_api
+    first = create(continuity="conversation", images=["data:image/png;base64,Zml4dHVyZQ=="])
+    second = create("Continue", first["id"], images=[])
+
+    assert second["status"] == "completed", second
+    assert calls[-1]["reference_images"] is None
+    assert app._load_video_state(second["id"])["references"] == []
+    third = create("Continue again", second["id"])
+    assert third["status"] == "completed", third
+    assert calls[-1]["reference_images"] is None
+    assert app._load_video_state(third["id"])["references"] == []
+
+
+def test_replacement_attaches_explicit_reference_with_selected_video_history(video_api):
+    _, create, _, calls, _ = video_api
+    reference = "data:image/png;base64,Zml4dHVyZQ=="
+    first = create(continuity="conversation", images=[reference])
+    second = create("Second version A", first["id"])
+    assert second["status"] == "completed", second
+
+    replacement = create("Second version B", first["id"], images=[reference])
+
+    assert replacement["status"] == "completed", replacement
+    assert replacement["context_source"] == "reference"
+    assert calls[-1]["reuse_thread"] is False
+    uploaded = calls[-1]["reference_images"]
+    assert len(uploaded) == 2
+    assert uploaded[0].startswith("data:video/")
+    assert uploaded[1] == reference
+
+
+def test_restored_conversation_reattaches_ten_explicit_references(video_api):
+    _, create, _, calls, _ = video_api
+    references = ["data:image/png;base64,Zml4dHVyZQ=="] * app.MAX_REFERENCE_IMAGES
+    first = create(continuity="conversation", images=references)
+    second = create("Continue with the same references", first["id"], images=references)
+
+    assert second["status"] == "completed", second
+    assert second["context_source"] == "conversation"
+    assert calls[-1]["reference_images"] == references
+
+
+def test_reattached_references_count_towards_last_frame_attachment_limit(video_api):
+    _, create, _, calls, _ = video_api
+    references = ["data:image/png;base64,Zml4dHVyZQ=="] * app.MAX_REFERENCE_IMAGES
+    first = create(continuity="conversation", images=references)
+    second = create("Continue with a last frame", first["id"],
+                    continuity="last_frame", images=references)
+
+    assert second["status"] == "failed", second
+    assert "附件限制" in second["error"]
+    assert len(calls) == 1

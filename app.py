@@ -1585,7 +1585,7 @@ def _create_video_task(prompt: str, request: dict, metadata: dict,
 
 def _run_video_continuation(task_id: str, request: dict, chain: list[dict],
                             references: list[str], parent_state: dict, timeout: int,
-                            timing: TaskTiming) -> dict:
+                            timing: TaskTiming, *, references_explicit: bool = False) -> dict:
     """Lease the parent account only for this turn and restore the selected branch."""
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
     started = time.monotonic()
@@ -1613,7 +1613,10 @@ def _run_video_continuation(task_id: str, request: dict, chain: list[dict],
         context = parent_state.get("video_context")
         restored = bool(context and engine.resume_video_context(context))
         refs = list(references)
-        if restored and references == parent_state.get("references", []):
+        # Explicit references belong to this turn even when their bytes match
+        # the parent's attachments. Only inherited references can be reused.
+        if (restored and not references_explicit
+                and references == parent_state.get("references", [])):
             refs = []
         prompt = segment_prompt({**request, "prompt": ""},
                                 {"index": len(chain) + 1, "duration": request["duration"],
@@ -2158,8 +2161,9 @@ async def create_video(req: VideoRequest, _=Depends(auth),
         raise HTTPException(400, "reference_mode 只能是 first_frame 或 reference")
     reference_fields = {"images", "videos", "audios", "files", "image", "image_url",
                         "reference_image"}
+    references_explicit = bool(reference_fields.intersection(req.model_fields_set))
     raw_references = _video_references(req)
-    if chain and not reference_fields.intersection(req.model_fields_set):
+    if chain and not references_explicit:
         raw_references = parent_state.get("references") or []
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, raw_references)
@@ -2218,7 +2222,8 @@ async def create_video(req: VideoRequest, _=Depends(auth),
                 store.update_task(task["id"], progress=p)
             if chain:
                 res = _run_video_continuation(task["id"], settings, chain, ref_images,
-                                               parent_state, timeout, timing)
+                                               parent_state, timeout, timing,
+                                               references_explicit=references_explicit)
                 acc_id = chain[-1]["account"]
             elif storyboard is not None:
                 def segment_cb(states):
