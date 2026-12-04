@@ -9,10 +9,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MUSE2API_CHROMIUM=/usr/bin/chromium \
     MUSE2API_CDP_PORT=19210
 
-ARG BUILD_SHA=
-ENV MUSE2API_BUILD_SHA=$BUILD_SHA
-LABEL org.opencontainers.image.revision=$BUILD_SHA
-
 WORKDIR /app
 
 # 安装 Chromium、中文字体与核心依赖
@@ -40,6 +36,13 @@ COPY tools/ ./tools/
 
 # 创建持久化数据目录
 RUN mkdir -p /app/data/media /app/data/downloads /root/muse2api-profiles
+
+ARG BUILD_SHA=
+ARG BUILD_BRANCH=
+ENV MUSE2API_BUILD_SHA=$BUILD_SHA \
+    MUSE2API_BUILD_BRANCH=$BUILD_BRANCH
+LABEL org.opencontainers.image.revision=$BUILD_SHA \
+    org.opencontainers.image.ref.name=$BUILD_BRANCH
 
 VOLUME ["/app/data"]
 

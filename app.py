@@ -3525,11 +3525,16 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     local = _read_local_version()
     local_version = str(local.get("version") or "unknown")
     local_sha = os.environ.get("MUSE2API_BUILD_SHA", "").strip()
+    local_branch = os.environ.get("MUSE2API_BUILD_BRANCH", "").strip()
     has_git = os.path.exists(os.path.join(BASE_DIR, ".git"))
     if not local_sha and has_git:
         result = _git(["rev-parse", "HEAD"])
         if result.returncode == 0:
             local_sha = result.stdout.strip()
+    if not local_branch and has_git:
+        result = _git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        if result.returncode == 0:
+            local_branch = result.stdout.strip()
     if not local_sha and os.path.isfile(_installed_sha_file()):
         with open(_installed_sha_file()) as f:
             local_sha = f.read().strip()
@@ -3576,7 +3581,7 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     has_update = bool((local_sha and remote_sha and local_sha != remote_sha) or
                       (remote_version and local_version != remote_version))
     data = {"repo_url": REPO_URL, "repo_ref": REPO_REF, "has_git": has_git,
-            "local_version": local_version, "local_sha": local_sha,
+            "local_version": local_version, "local_sha": local_sha, "local_branch": local_branch,
             "remote_version": remote_version, "remote_sha": remote_sha, "remote_commit": remote_commit,
             "remote_msg": remote_msg, "remote_time": remote_time,
             "has_update": has_update, "up_to_date": (not has_update and not local_dirty) if verified else None,

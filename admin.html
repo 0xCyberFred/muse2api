@@ -2325,22 +2325,23 @@ async function loadRepoStatus(force){
     const box = $('repoCommitsBox');
     const banner = $('updateBanner');
     const lVer = 'v' + (s.local_version || '1.5.0');
+    const installedVersion = [lVer, s.local_branch].filter(Boolean).join(' · ');
     const rVer = 'v' + (s.remote_version || s.local_version || '1.5.0');
 
     const state = LANG === 'en'
       ? (s.has_update ? 'Update available' : s.up_to_date === true ? 'Up to date' : 'Version status unconfirmed')
       : (s.has_update ? '有更新' : s.up_to_date === true ? '已是最新' : '版本状态待确认');
     badge.className = 'badge ' + (s.has_update ? 'warn' : s.up_to_date === true ? 'ok' : 'mute');
-    badge.textContent = `${state} · ${lVer} (${s.local_sha || 'unknown'})`;
+    badge.textContent = `${state} · ${installedVersion} (${s.local_sha || 'unknown'})`;
     topBtn.classList.toggle('updpill-alert', !!s.has_update);
-    topBtn.innerHTML = `📦 <span id="repoTopTxt">${esc(lVer)} · ${esc(state)}</span>`;
+    topBtn.innerHTML = `📦 <span id="repoTopTxt">${esc(installedVersion)} · ${esc(state)}</span>`;
     const bannerHighlights = LANG === 'en' ? (s.highlights_en || s.highlights) : s.highlights;
     $('updBannerVer').textContent = rVer + ' (' + (s.remote_sha || 'unknown') + ')';
     $('updBannerMsg').textContent = s.managed_deployment
       ? (LANG === 'en' ? 'Rebuild and switch the configured image to update.' : '请从配置的仓库分支重建并切换镜像。')
       : ((bannerHighlights || [])[0] || s.remote_msg || state);
     banner.classList.toggle('show', !!s.has_update && !!s.remote_sha && s.remote_sha !== _dismissedSha);
-    desc.innerHTML = `${LANG === 'en' ? 'Installed version: ' : '当前已部署版本：'}<code>${esc(lVer)}</code>（Commit: <code>${esc(s.local_sha || '—')}</code>） · ` +
+    desc.innerHTML = `${LANG === 'en' ? 'Installed version: ' : '当前已部署版本：'}<code>${esc(installedVersion)}</code>（Commit: <code>${esc(s.local_sha || '—')}</code>） · ` +
       `${LANG === 'en' ? 'Update source: ' : '更新来源：'}<a href="${esc(s.repo_url)}" target="_blank">${esc(s.repo_url)}</a> / <code>${esc(s.repo_ref || 'main')}</code><br>` +
       `${LANG === 'en' ? 'Remote version: ' : '远端版本：'}<code>${esc(s.remote_version || '未知')}</code>（Commit: <code>${esc(s.remote_sha || '—')}</code>）` +
       (s.check_error ? `<br>${esc(s.check_error)}` : '') +

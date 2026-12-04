@@ -2,8 +2,12 @@ version: '3.8'
 
 services:
   muse2api:
-    build: .
-    image: muse2api:latest
+    build:
+      context: .
+      args:
+        BUILD_SHA: ${MUSE2API_BUILD_SHA:-}
+        BUILD_BRANCH: ${MUSE2API_BUILD_BRANCH:-}
+    image: ${MUSE2API_IMAGE:-muse2api:latest}
     container_name: muse2api
     init: true
     restart: always
@@ -12,6 +16,10 @@ services:
     environment:
       # 管理与 API 鉴权 Key（从 .env 或宿主环境读取，留空则自动生成）
       - MUSE2API_KEY=${MUSE2API_KEY:-}
+      # 更新检查来源与镜像部署方式
+      - MUSE2API_REPOSITORY=${MUSE2API_REPOSITORY:-czg86389-hub/muse2api}
+      - MUSE2API_REPO_REF=${MUSE2API_REPO_REF:-main}
+      - MUSE2API_MANAGED_DEPLOYMENT=${MUSE2API_MANAGED_DEPLOYMENT:-0}
       # 服务对外基准 URL，如 https://your-domain.com（留空则管理前端自动检测当前域名）
       - MUSE2API_PUBLIC_BASE=
       # 超时配置（秒）

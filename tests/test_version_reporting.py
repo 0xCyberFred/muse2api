@@ -39,6 +39,24 @@ class VersionReportingTests(unittest.TestCase):
             with self.assertRaises(app.HTTPException) as cm:app._upgrade_from_github_sync()
         self.assertEqual(cm.exception.status_code,409);get.assert_not_called()
 
+    def test_image_reports_its_build_branch_independently_of_update_source(self):
+        with patch.object(app, 'BASE_DIR', HOME.name), \
+             patch.object(app, 'REPO_REF', 'main'), \
+             patch.dict(os.environ, {'MUSE2API_BUILD_BRANCH': 'dev'}), \
+             patch('requests.get', side_effect=ConnectionError('offline')):
+            result = app._check_update_sync(force=True)
+        self.assertEqual(result['local_branch'], 'dev')
+        self.assertEqual(result['repo_ref'], 'main')
+
+    def test_missing_build_branch_does_not_use_update_source(self):
+        with patch.object(app, 'BASE_DIR', HOME.name), \
+             patch.object(app, 'REPO_REF', 'dev'), \
+             patch.dict(os.environ, {'MUSE2API_BUILD_BRANCH': ''}), \
+             patch('requests.get', side_effect=ConnectionError('offline')):
+            result = app._check_update_sync(force=True)
+        self.assertEqual(result['local_branch'], '')
+        self.assertEqual(result['repo_ref'], 'dev')
+
     def test_failed_upgrade_does_not_record_remote_as_installed(self):
         target='a'*40
         marker=Path(HOME.name)/'failed-installed-sha'

@@ -42,10 +42,13 @@ class ReleaseIntegrationTests(unittest.TestCase):
 
     def test_git_worktree_reports_its_real_commit(self):
         expected=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()[:7]
-        with patch('requests.get',side_effect=remote),patch.dict(os.environ,{'MUSE2API_BUILD_SHA':''}):
+        branch = subprocess.run(['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'],
+                                cwd=ROOT, capture_output=True, text=True).stdout.strip()
+        with patch('requests.get',side_effect=remote),patch.dict(os.environ,{'MUSE2API_BUILD_SHA':'', 'MUSE2API_BUILD_BRANCH': ''}):
             data=app._check_update_sync(force=True)
         self.assertTrue(data['has_git'])
         self.assertEqual(data['local_sha'],expected)
+        self.assertEqual(data['local_branch'], branch)
 
     def test_new_modules_are_in_docker_and_maintainer_copy_lists(self):
         docker=(ROOT/'Dockerfile').read_text()
